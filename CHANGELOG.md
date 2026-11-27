@@ -13,6 +13,12 @@
 - A key whose name holds a space was lost when a dict or list of the same domain changed in the same write.
 - A deleted key was not reported while a nested key of the same name remained.
 - A list that lost one element and gained another in one write came out as two identical `-array` lines. One now.
+- Run as root with `--log` in a folder another user can write, the log could be swapped for a link mid-session and the link's target written. The log is opened once now.
+- Run as root, an `id`, `stat` or `defaults` placed first in the caller's `PATH` ran instead of the system one. `PATH` is fixed now.
+- In ALL mode, a change made right after `You can now make your changes` was missed by the watchers (default apps, Bluetooth, time zone…). That line now waits until each has read its starting state.
+
+### UX
+- A nested key or value skipped for a tab or newline in it is now named in a NOTE, so the change is not lost without a word.
 
 ## 1.5.3 — 2026-11-12
 
