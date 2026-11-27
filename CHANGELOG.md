@@ -7,6 +7,12 @@
 - An element added to a list whose name holds a space or a `'` gave a PlistBuddy `Add` that failed. The name is escaped now.
 - An empty binary value emitted nothing. It is `-data ""` now.
 - Deleting a key literally named `:name:N` gave a PlistBuddy `Delete :name:Nname`. Fixed.
+- A tab or newline in a nested key or value, or in a default-app entry, could put text of its choosing after `-array` or `utiluti` on an emitted line. Such keys and values are skipped now.
+- A value that changed type between two reads could be pasted bare after `-int`, `-float`, `-bool` or `-date`. It must have the shape of its type now.
+- Run as root with a log path that was a symbolic link, the link's target was emptied and given to the console user. A link is no longer followed; the log goes to `/tmp`.
+- A key whose name holds a space was lost when a dict or list of the same domain changed in the same write.
+- A deleted key was not reported while a nested key of the same name remained.
+- A list that lost one element and gained another in one write came out as two identical `-array` lines. One now.
 
 ## 1.5.3 — 2026-11-12
 

@@ -762,7 +762,8 @@ PREFWATCH_TMPDIR=$(/usr/bin/mktemp -d "/tmp/prefwatch.${$}.XXXXXX") || {
 trap '/bin/rm -rf "$PREFWATCH_TMPDIR" 2>/dev/null || true' EXIT
 
 # Reclaim tmpdirs of crashed runs.
-for _stale in /tmp/prefwatch.[0-9]*(N/); do
+# (U): ours only. Root does not rm -rf a tree another user planted under that name.
+for _stale in /tmp/prefwatch.[0-9]*(N/U); do
   _stale_pid="${${_stale:t}#prefwatch.}"
   _stale_pid="${_stale_pid%%.*}"
   [ "$_stale_pid" = "$$" ] && continue
@@ -876,10 +877,23 @@ init_cache() {
   fi
 }
 
+# Create or empty a log without following a symlink in its place: under root a
+# planted link had its target emptied, then handed to the console user.
+_log_truncate() {
+  if [ -L "$1" ]; then print -u2 "prefwatch: $1 is a symbolic link, not followed"; return 1; fi
+  local _fd
+  if [ "${HAVE_ZSH_SYSTEM:-false}" = true ]; then
+    sysopen -w -o creat,trunc,nofollow -u _fd "$1" 2>/dev/null || return 1
+    exec {_fd}>&-
+  else
+    ( : > "$1" ) 2>/dev/null
+  fi
+}
+
 prepare_logfile() {
   local path="$1"
   /bin/mkdir -p "$(/usr/bin/dirname "$path")" 2>/dev/null || true
-  if ! ( : > "$path" ) 2>/dev/null; then
+  if ! _log_truncate "$path"; then
     local fname
     fname="$(/usr/bin/basename "$path")"
     path="/tmp/${fname}"
@@ -888,14 +902,15 @@ prepare_logfile() {
     if [ -L "$path" ] || { [ -e "$path" ] && { [ ! -f "$path" ] || [ ! -O "$path" ]; }; }; then
       path="${path%.log}.$$.log"
     fi
-    : > "$path" 2>/dev/null || true
+    _log_truncate "$path" || true
   fi
   # The log holds TCC, network, shares and account names: owner-only.
-  /bin/chmod 600 "$path" 2>/dev/null || true
+  # -h on both: a link swapped in after the open is not followed either.
+  /bin/chmod -h 600 "$path" 2>/dev/null || true
   # Under sudo hand the file to the console user so Console.app can read it.
   # /usr/bin/id, not `id`: `local path` here shadows PATH.
   if [ "$(/usr/bin/id -u)" -eq 0 ] && [ -n "${CONSOLE_USER:-}" ] && [ "$CONSOLE_USER" != "root" ]; then
-    /usr/sbin/chown "$CONSOLE_USER" "$path" 2>/dev/null || true
+    /usr/sbin/chown -h "$CONSOLE_USER" "$path" 2>/dev/null || true
   fi
   echo "$path"
 }
@@ -2050,6 +2065,14 @@ extract_type_value_with_plutil() {
       value=$(printf '%s' "$value" | /usr/bin/base64 -D 2>/dev/null | /usr/bin/od -v -An -tx1 | /usr/bin/tr -d ' \n') || return 1
       (( ${#value} <= 2048 )) || return 1 ;;
   esac
+  # -type and -extract are two reads, and the caller pastes int, float, bool
+  # and date bare: a string written in between must not pass as one of them.
+  case "$type" in
+    bool)  [[ "$value" == (TRUE|FALSE) ]] || return 1 ;;
+    int)   [[ "$value" =~ '^-?[0-9]+$' ]] || return 1 ;;
+    float) [[ "$value" =~ '^-?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?$|^-?(inf|nan)$' ]] || return 1 ;;
+    date)  [[ "$value" =~ '^[0-9TZ:.+-]+$' ]] || return 1 ;;
+  esac
   printf '%s|%s|\n' "$type" "$value"
 }
 
@@ -2428,8 +2451,7 @@ _process_py_meta() {
 
   local _domain_note_emitted=false _last_array_base=""
   local -a _pending_comments=()
-  local _array_base _array_idx _array_keys _pb_cmd _pc _k _mdm_path _pb_esc pb_full
-  local -a _array_key_list
+  local _array_base _array_idx _array_keys _pb_cmd _pc _mdm_path _pb_esc pb_full
 
   while IFS=$'\t' read -r _array_base _array_idx _array_keys; do
     [ -n "$_array_base" ] || continue
@@ -2442,8 +2464,8 @@ _process_py_meta() {
     # ARRAYRW: the whole string array in one command; the deletion worker skips it.
     if [ "$_array_base" = "ARRAYRW" ]; then
       local _rw_base="$_array_idx" _rw_host=""
-      _SKIP_KEYS["$_rw_base"]=1
-      _ARRAY_REWRITTEN["$_rw_base"]=1
+      # Bare subscript: ["$x"] stores the quotes and the deletion worker emitted the list again.
+      _ARRAY_REWRITTEN[$_rw_base]=1
       if is_noisy_key "$dom" "$_rw_base"; then _dbg_filtered "$dom $_rw_base (noise-array)"; continue; fi
       if [ "$_domain_note_emitted" = "false" ]; then
         _emit_contextual_note "$dom" "$_rw_base"
@@ -2514,27 +2536,8 @@ _process_py_meta() {
       _log_kind "$kind" "Cmd: $(_mdm_wrap "$pb_full")"
       continue
     fi
-    # Metadata line: fill _SKIP_KEYS at every level the workers produced.
+    # Metadata line: the array or dict the next PBCMD lines belong to.
     _last_array_base="$_array_base"
-    _SKIP_KEYS["$_array_base"]=1
-    if [ -n "$_array_idx" ]; then
-      _SKIP_KEYS[":${_array_base}:${_array_idx}"]=1
-    fi
-    if [ -n "$_array_keys" ]; then
-      IFS=',' read -rA _array_key_list <<< "$_array_keys"
-      for _k in "${_array_key_list[@]}"; do
-        [ -n "$_k" ] || continue
-        _k="${_k#"${_k%%[![:space:]]*}"}"; _k="${_k%"${_k##*[![:space:]]}"}"   # trim, fork-free
-        [ -n "$_k" ] || continue
-        _SKIP_KEYS["$_k"]=1
-        _SKIP_KEYS["${_array_base}:${_k}"]=1
-        _SKIP_KEYS[":${_array_base}:${_k}"]=1
-        if [ -n "$_array_idx" ]; then
-          _SKIP_KEYS["${_array_base}:${_array_idx}:${_k}"]=1
-          _SKIP_KEYS[":${_array_base}:${_array_idx}:${_k}"]=1
-        fi
-      done
-    fi
   done <<< "$meta_raw"
   # Flush buffered comments (a NOTE can be the only output), except the two that
   # INTRODUCE commands, when every PBCMD was filtered.
@@ -2595,7 +2598,7 @@ _process_diff_lines() {
     # A key may hold a " (plutil -p escapes nothing): split on the first `" => `.
     # Into a variable first: that expansion inside [ ] is an "invalid subscript".
     if [[ "$_aline" == *'" => '* ]]; then _aline="${_aline#*\"}"; _aline="${_aline%%\" => *}"; _added_keys[$_aline]=1; fi
-  done < <(/usr/bin/diff -u "$prev" "$curr" 2>/dev/null | /usr/bin/awk 'NR>2 && $0 ~ /^\+/ && $0 !~ /^\+\+\+/' || true)  # diff exits 1 when files differ (always, here) → pipefail fires ZERR/set -e; guard it
+  done < <(/usr/bin/diff -u "$prev" "$curr" 2>/dev/null | /usr/bin/awk 'NR>2 && $0 ~ /^\+  "/' || true)  # top-level additions only; diff exits 1 when files differ (always, here) → pipefail fires ZERR/set -e; guard it
 
   local dline kv keyname val snippet pretty_key array_meta array_name array_idx trimmed cmd delete_cmd
   while IFS= read -r dline; do
@@ -2611,14 +2614,6 @@ _process_diff_lines() {
     [ -n "$keyname" ] || continue
 
     [ -n "${_SKIP_KEYS[$keyname]:-}" ] && continue
-
-    # Drop sub-keys of dict additions leaking into the top-level diff.
-    if [ "${_HAS_ARRAY_ADDITIONS:-false}" = "true" ] && [[ "$keyname" != *":"* ]]; then
-      if [[ "$keyname" == *" "* ]] || \
-         [[ "$keyname" =~ ^(InputSourceKind|KeyboardLayout|tile-data|file-data|file-label|bundle-identifier|_CFURLString).*$ ]]; then
-        continue
-      fi
-    fi
 
     if is_noisy_key "$dom" "$keyname"; then _dbg_filtered "$dom $keyname (noise-key)"; continue; fi
 
@@ -2637,6 +2632,7 @@ _process_diff_lines() {
     case "$dline" in
       +*)
         [ -n "$array_name" ] && continue
+        # Top-level keys only (two spaces in a plutil -p dump): the workers own the rest.
         [[ "$dline" =~ ^[+][[:space:]]{4,}\" ]] && continue
         trimmed="${val#"${val%%[![:space:]]*}"}"; trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
         cmd=$(_build_defaults_write_cmd "$dom" "$keyname" "$trimmed" "$hostflag" "$type_src")
@@ -2646,8 +2642,9 @@ _process_diff_lines() {
         [[ "$dline" =~ ^[-][[:space:]]{4,}\" ]] && continue
         [ -n "${_added_keys[$keyname]:-}" ] && continue
         [[ "$dom" == com.apple.print.custompresets* ]] && continue
-        # Truly gone, not just changed.
-        if [ -z "$array_name" ] && /usr/bin/grep -qF "\"$keyname\" =>" "$curr" 2>/dev/null; then
+        # Truly gone, not just changed. At the top level only: a nested key of
+        # the same name once hid the deletion. ENVIRON keeps a \ in the key.
+        if [ -z "$array_name" ] && _PW_K="  \"$keyname\" =>" /usr/bin/awk 'index($0, ENVIRON["_PW_K"]) == 1 { f = 1; exit } END { exit !f }' "$curr" 2>/dev/null; then
           continue
         fi
         delete_cmd=$(_build_defaults_delete_cmd "$dom" "$keyname" "$array_name" "$array_idx" "$hostflag")
@@ -2706,8 +2703,25 @@ def load(path):
         except Exception:
             return {}
 
-prev = load(prev_path)
-curr = load(curr_path)
+def _ctl(s):
+    return any(ord(c) < 32 or ord(c) == 127 for c in s)
+
+# The records below are lines of tab or \x1f fields, some pasted into a command
+# as they are: a key or a nested string holding a control character forged one.
+# Such a key is dropped, such a value becomes None (no plist type, never emitted).
+# A top-level string stays: the shell reads multi-line ones from the file.
+def _safe(obj, top=True):
+    if isinstance(obj, dict):
+        return {k: (v if top and isinstance(v, str) else _safe(v, False))
+                for k, v in obj.items() if not _ctl(k)}
+    if isinstance(obj, list):
+        return [_safe(e, False) for e in obj]
+    if isinstance(obj, str) and _ctl(obj):
+        return None
+    return obj
+
+prev = _safe(load(prev_path))
+curr = _safe(load(curr_path))
 
 # defaults parses each -array element as an old-style plist: (x) became a
 # list, $(x) {x} <x> were refused. Plain ones stay bare; others go quoted.
@@ -2895,7 +2909,8 @@ for prefix, index, item in results:
                 import urllib.parse as _up
                 _url = (td.get("file-data") or {}).get("_CFURLString") or ""
                 _path = _up.unquote(_url.replace("file://", "").rstrip("/")) if _url else ""
-                if _path:
+                # unquote() can decode a %0A the tree no longer holds.
+                if _path and not _ctl(_path):
                     _sect = "apps" if arr_name == "persistent-apps" else "others"
                     # The line is copied and run: a ' in the path closes the quote.
                     _pq = _path.replace("'", "'\\''")
@@ -3053,8 +3068,6 @@ emit_array_deletions() {
   typeset -A _noted_del_arrays=()
   while IFS=$'\x1f' read -r base idx keylist app_label elem_value elem_rewrite; do
     [ -n "$base" ] || continue
-    # This worker owns the key, or the diff pass builds an invalid write.
-    _SKIP_KEYS["$base"]=1
 
     if is_noisy_key "$dom" "$base"; then _dbg_filtered "$dom $base (noise-array)"; continue; fi
     # Already emitted whole by the additions worker (a replace in one diff).
@@ -3338,7 +3351,7 @@ PY
 }
 
 # Run the 3 Python workers in parallel; fill the GLOBALS _SKIP_KEYS and
-# _HAS_ARRAY_ADDITIONS (never local). Args: kind dom prev_json curr_json path key
+# _MLSTR_KEYS (never local). Args: kind dom prev_json curr_json path key
 _run_py_diff_workers() {
   local kind="$1" dom="$2" prev_json="$3" curr_json="$4" pb_plist_path="$5" key="$6"
   local _py_add="$CACHE_DIR/${key}.py.add" _py_del="$CACHE_DIR/${key}.py.del" _py_nest="$CACHE_DIR/${key}.py.nest"
@@ -3362,9 +3375,6 @@ _run_py_diff_workers() {
     fi
   fi
   if [ -n "$_array_meta_raw" ]; then
-    # MLSTR flags alone would drop the spaced keys of this diff (see _process_diff_lines).
-    local -a _meta_lines=("${(@f)_array_meta_raw}")
-    (( ${#${_meta_lines:#MLSTR$'\t'*}} )) && _HAS_ARRAY_ADDITIONS=true
     _process_py_meta "$kind" "$dom" "$_array_meta_raw" "$pb_plist_path"
   fi
   emit_array_deletions "$kind" "$dom" "$prev_json" "$curr_json" "$_py_del" "$pb_plist_path"
@@ -4097,7 +4107,6 @@ show_plist_diff() {
 
   typeset -gA _SKIP_KEYS _ARRAY_REWRITTEN _MLSTR_KEYS
   _SKIP_KEYS=(); _ARRAY_REWRITTEN=(); _MLSTR_KEYS=()
-  typeset -g _HAS_ARRAY_ADDITIONS=false
   # The print-preset NOTE below needs this diff to add a command line.
   local _cmd0=${_CMD_LINES:-0}
 
@@ -4164,7 +4173,6 @@ show_domain_diff() {
   prev_json="$CACHE_DIR/${key}.prev.json"
   typeset -gA _SKIP_KEYS _ARRAY_REWRITTEN _MLSTR_KEYS
   _SKIP_KEYS=(); _ARRAY_REWRITTEN=(); _MLSTR_KEYS=()
-  typeset -g _HAS_ARRAY_ADDITIONS=false
   local _cmd0=${_CMD_LINES:-0}
 
   if [ -n "$PYTHON3_BIN" ] && [ -s "$prev_json" ] && [ -s "$curr_json" ]; then
@@ -4731,7 +4739,7 @@ cups_watch() {
       uri=$(/usr/bin/lpstat -v "$printer" 2>/dev/null | /usr/bin/sed -nE 's/.*:[[:space:]]+(.*)/\1/p') || uri=""
 
       local opts=""
-      opts=$( { /usr/bin/lpoptions -p "$printer" 2>/dev/null | /usr/bin/tr ' ' '\n' | /usr/bin/grep -E '^(media|sides|print-color-mode|print-quality|printer-is-shared)=' | while IFS= read -r o; do printf " -o %s" "$o"; done; } || true)  # grep exits 1 if the printer has none of these → guard set -e
+      opts=$( { /usr/bin/lpoptions -p "$printer" 2>/dev/null | /usr/bin/tr ' ' '\n' | /usr/bin/grep -E '^(media|sides|print-color-mode|print-quality|printer-is-shared)=[A-Za-z0-9_.,:-]+$' | while IFS= read -r o; do printf " -o %s" "$o"; done; } || true)  # pasted bare into a sudo line: plain values only. grep exits 1 on none → guard set -e
 
       # Escaped: a queue name allows $, backtick and parentheses, and the URI comes from mDNS.
       local cmd="sudo lpadmin -p \"$(_escape_dq "$printer")\""
@@ -5191,10 +5199,13 @@ for rec in recs:
     if not isinstance(rec, dict): continue
     name = one(rec, "RecordName")
     if not name: continue
+    # A tab or newline in a name shifts the fields; the flags are pasted bare.
+    def flag(key): return "1" if str(one(rec, key, "0")) == "1" else "0"
+    if any(ord(c) < 32 for c in "".join(str(one(rec, k)) for k in ("RecordName", "directory_path", "smb_name"))): continue
     # Only the seven fields `sharing` can set; per-machine UUIDs are not selected.
-    rows.append((name, one(rec,"directory_path"), one(rec,"smb_shared","0"),
-                 one(rec,"smb_guestaccess","0"), one(rec,"smb_readonly","0"),
-                 one(rec,"smb_sealed","0"), one(rec,"smb_name", name)))
+    rows.append((name, one(rec,"directory_path"), flag("smb_shared"),
+                 flag("smb_guestaccess"), flag("smb_readonly"),
+                 flag("smb_sealed"), one(rec,"smb_name", name)))
 for row in sorted(rows):
     print("\t".join(str(x) for x in row))
 ' || true
@@ -5372,7 +5383,9 @@ for e in d.get("LSHandlers", []):
     else:
         continue
     if key in seen: continue
-    seen.add(key); rows.append(key + "\t" + app)
+    # The file is user-writable: a newline here started a row whose first field is pasted bare.
+    if any(ord(c) < 32 for c in key.split("\t", 1)[1] + str(app)): continue
+    seen.add(key); rows.append(key + "\t" + str(app))
 for r in sorted(rows): print(r)
 PY
   }
@@ -5380,7 +5393,7 @@ PY
   _onchange_defapps() {
     local _snap="$1" _curr="$2" _kind _what _app
     while IFS=$'\t' read -r _kind _what _app; do
-      [ -n "$_kind" ] || continue
+      [[ "$_kind" == (url|type) ]] || continue
       _note_should_show __default_apps__ && log_line "Cmd: # NOTE: needs utiluti (github.com/scriptingosx/utiluti)"
       # Every type prompts, not only the browser (CSV measured on 27.0.1); utiluti
       # blocks until someone answers, so an unattended policy hangs.
@@ -5671,7 +5684,9 @@ nvram_watch() {
         StartupMute)
           log_line "Cmd: # NOTE: startup sound changed (Settings > Sound). It lives in NVRAM, not a plist." ;;
       esac
-      log_line "Cmd: sudo /usr/sbin/nvram ${_k}=$(_escape_dq "$_v")"
+      # nvram prints a printable byte as itself: a volume of 0x3B is `;`.
+      if [[ "$_v" =~ '^[A-Za-z0-9%._:/+-]*$' ]]; then log_line "Cmd: sudo /usr/sbin/nvram ${_k}=${_v}"
+      else log_line "Cmd: sudo /usr/sbin/nvram \"${_k}=$(_escape_dq "$_v")\""; fi
     done < "$_curr"
     return 0
   }
@@ -5702,9 +5717,9 @@ timezone_watch() {
           # Automatic time zone can overwrite a manual set.
           [ "$(defaults read /Library/Preferences/com.apple.timezone.auto Active 2>/dev/null)" = "1" ] \
             && _log_note_wrapped "" "'Set time zone automatically' is ON (com.apple.timezone.auto). It can override a manual set; turn it off first (Settings > Date & Time)"
-          log_line "Cmd: sudo /usr/sbin/systemsetup -settimezone \"$_v\"" ;;
+          log_line "Cmd: sudo /usr/sbin/systemsetup -settimezone \"$(_escape_dq "$_v")\"" ;;
         ntp)
-          log_line "Cmd: sudo /usr/sbin/systemsetup -setnetworktimeserver \"$_v\"" ;;
+          log_line "Cmd: sudo /usr/sbin/systemsetup -setnetworktimeserver \"$(_escape_dq "$_v")\"" ;;
       esac
     done < "$_curr"
     return 0
