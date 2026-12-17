@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.5.4 — 2026-12-17
+
+### Fix
+- A multi-line string changed past its first line emitted nothing; one whose first line ended in `"` was cut there. Both are written whole now.
+- An element added to a list whose name holds a space or a `'` gave a PlistBuddy `Add` that failed. The name is escaped now.
+- An empty binary value emitted nothing. It is `-data ""` now.
+- Deleting a key literally named `:name:N` gave a PlistBuddy `Delete :name:Nname`. Fixed.
+- A tab or newline in a nested key or value, or in a default-app entry, could put text of its choosing after `-array` or `utiluti` on an emitted line. Such keys and values are skipped now.
+- A value that changed type between two reads could be pasted bare after `-int`, `-float`, `-bool` or `-date`. It must have the shape of its type now.
+- Run as root with a log path that was a symbolic link, the link's target was emptied and given to the console user. A link is no longer followed; the log goes to `/tmp`.
+- A key whose name holds a space was lost when a dict or list of the same domain changed in the same write.
+- A deleted key was not reported while a nested key of the same name remained.
+- A list that lost one element and gained another in one write came out as two identical `-array` lines. One now.
+- Run as root with `--log` in a folder another user can write, the log could be swapped for a link mid-session and the link's target written. The log is opened once now.
+- Run as root, an `id`, `stat` or `defaults` placed first in the caller's `PATH` ran instead of the system one. `PATH` is fixed now.
+- In ALL mode, a change made right after `You can now make your changes` was missed by the watchers (default apps, Bluetooth, time zone…). That line now waits until each has read its starting state.
+
+### UX
+- A nested key or value skipped for a tab or newline in it is now named in a NOTE, so the change is not lost without a word.
+
 ## 1.5.3 — 2026-11-12
 
 ### Feature
