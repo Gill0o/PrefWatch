@@ -74,8 +74,15 @@ TRAPZERR() {
   local _loc="${funcfiletrace[1]:-?}" _fn="${funcstack[2]:-main}"
   print -u2 "prefwatch: set -e ABORT at ${_loc} (in ${_fn})" 2>/dev/null || true
   # No fallback file: a fixed /tmp name, appended as root, follows a planted symlink.
-  [ -n "${LOGFILE:-}" ] && { printf '# ABORT: set -e at %s (in %s)\n' "$_loc" "$_fn" >> "$LOGFILE"; } 2>/dev/null || true
+  { printf '# ABORT: set -e at %s (in %s)\n' "$_loc" "$_fn" >&$LOGFD; } 2>/dev/null || true
 }
+
+# Fixed PATH: under root a caller's PATH must not pick id, stat or defaults.
+# The caller's is kept for one lookup only: a Homebrew or pyenv python3.
+_PW_CALLER_PATH="${PATH:-}"
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+# Every log write goes to LOGFD; /dev/null until _log_open_fd points it at the file.
+exec {LOGFD}>/dev/null
 
 SCRIPT_VERSION=$(head -20 "$0" 2>/dev/null | /usr/bin/grep "^# Version:" | /usr/bin/sed -E 's/^# Version: //' | head -1) || true
 [ -z "$SCRIPT_VERSION" ] && SCRIPT_VERSION="unknown"
@@ -747,9 +754,8 @@ fi
 
 if [ "$_clt_installed" = "true" ] && [ -x /usr/bin/python3 ] && _python3_validate /usr/bin/python3; then
   : # validated via CLT python3
-elif command -v python3 >/dev/null 2>&1; then
+elif _candidate="$(PATH="$_PW_CALLER_PATH" whence -p python3 2>/dev/null)"; then
   # Non-system python3 (Homebrew, pyenv): safe without CLT.
-  _candidate="$(command -v python3)"
   if [ "$_candidate" != "/usr/bin/python3" ] && _python3_validate "$_candidate"; then
     : # validated via alternative python3
   fi
@@ -762,7 +768,8 @@ PREFWATCH_TMPDIR=$(/usr/bin/mktemp -d "/tmp/prefwatch.${$}.XXXXXX") || {
 trap '/bin/rm -rf "$PREFWATCH_TMPDIR" 2>/dev/null || true' EXIT
 
 # Reclaim tmpdirs of crashed runs.
-for _stale in /tmp/prefwatch.[0-9]*(N/); do
+# (U): ours only. Root does not rm -rf a tree another user planted under that name.
+for _stale in /tmp/prefwatch.[0-9]*(N/U); do
   _stale_pid="${${_stale:t}#prefwatch.}"
   _stale_pid="${_stale_pid%%.*}"
   [ "$_stale_pid" = "$$" ] && continue
@@ -876,28 +883,55 @@ init_cache() {
   fi
 }
 
+# Create or empty a log without following a symlink in its place: under root a
+# planted link had its target emptied, then handed to the console user.
+_log_truncate() {
+  if [ -L "$1" ]; then print -u2 "prefwatch: $1 is a symbolic link, not followed"; return 1; fi
+  local _fd
+  if [ "${HAVE_ZSH_SYSTEM:-false}" = true ]; then
+    sysopen -w -o creat,trunc,nofollow -u _fd "$1" 2>/dev/null || return 1
+    exec {_fd}>&-
+  else
+    ( : > "$1" ) 2>/dev/null
+  fi
+}
+
+# Open the log once for the run, without following a link: reopened by path at
+# each line, a log in a writable folder could be swapped for one mid-session.
+_log_open_fd() {
+  local _fd
+  [ -L "$1" ] && return 1
+  if [ "${HAVE_ZSH_SYSTEM:-false}" = true ]; then
+    sysopen -a -o nofollow -u _fd "$1" 2>/dev/null || return 1
+  else
+    { exec {_fd}>>"$1"; } 2>/dev/null || return 1
+  fi
+  exec {LOGFD}>&-
+  LOGFD=$_fd
+}
+
 prepare_logfile() {
-  local path="$1"
-  /bin/mkdir -p "$(/usr/bin/dirname "$path")" 2>/dev/null || true
-  if ! ( : > "$path" ) 2>/dev/null; then
+  local lfile="$1"
+  /bin/mkdir -p "$(/usr/bin/dirname "$lfile")" 2>/dev/null || true
+  if ! _log_truncate "$lfile"; then
     local fname
-    fname="$(/usr/bin/basename "$path")"
-    path="/tmp/${fname}"
+    fname="$(/usr/bin/basename "$lfile")"
+    lfile="/tmp/${fname}"
     # /tmp fallback: a predictable name another user can pre-create as a symlink.
     # Accept only a plain file we own; test -L first (`-e` follows the link).
-    if [ -L "$path" ] || { [ -e "$path" ] && { [ ! -f "$path" ] || [ ! -O "$path" ]; }; }; then
-      path="${path%.log}.$$.log"
+    if [ -L "$lfile" ] || { [ -e "$lfile" ] && { [ ! -f "$lfile" ] || [ ! -O "$lfile" ]; }; }; then
+      lfile="${lfile%.log}.$$.log"
     fi
-    : > "$path" 2>/dev/null || true
+    _log_truncate "$lfile" || true
   fi
   # The log holds TCC, network, shares and account names: owner-only.
-  /bin/chmod 600 "$path" 2>/dev/null || true
+  # -h on both: a link swapped in after the open is not followed either.
+  /bin/chmod -h 600 "$lfile" 2>/dev/null || true
   # Under sudo hand the file to the console user so Console.app can read it.
-  # /usr/bin/id, not `id`: `local path` here shadows PATH.
   if [ "$(/usr/bin/id -u)" -eq 0 ] && [ -n "${CONSOLE_USER:-}" ] && [ "$CONSOLE_USER" != "root" ]; then
-    /usr/sbin/chown "$CONSOLE_USER" "$path" 2>/dev/null || true
+    /usr/sbin/chown -h "$CONSOLE_USER" "$lfile" 2>/dev/null || true
   fi
-  echo "$path"
+  echo "$lfile"
 }
 
 # y/n prompt. 0 yes, 1 no, 2 no channel or timeout. stdin, then /dev/tty,
@@ -1929,7 +1963,7 @@ _log() {
     fi
 
     printf "%s\n" "$out"
-    printf "%s\n" "$out" >> "$LOGFILE" 2>/dev/null || true
+    printf "%s\n" "$out" >&$LOGFD 2>/dev/null || true
     /usr/bin/logger -t "prefwatch[$tag]" -- "$out"
     return 0
   fi
@@ -1944,7 +1978,7 @@ _log() {
   fi
 
   printf "%s\n" "$line"
-  printf "%s\n" "$line" >> "$LOGFILE" 2>/dev/null || true
+  printf "%s\n" "$line" >&$LOGFD 2>/dev/null || true
   /usr/bin/logger -t "prefwatch[$tag]" -- "$msg"
 }
 
@@ -1963,7 +1997,7 @@ snapshot_notice() {
     return 0
   else
     printf "%s\n" "$line"
-    printf "%s\n" "$line" >> "$LOGFILE" 2>/dev/null || true
+    printf "%s\n" "$line" >&$LOGFD 2>/dev/null || true
   fi
   /usr/bin/logger -t "prefwatch[snapshot]" -- "$msg"
 }
@@ -2049,6 +2083,14 @@ extract_type_value_with_plutil() {
       # Past 1 KB a blob is serialized state (bookmark, archived object), not a setting.
       value=$(printf '%s' "$value" | /usr/bin/base64 -D 2>/dev/null | /usr/bin/od -v -An -tx1 | /usr/bin/tr -d ' \n') || return 1
       (( ${#value} <= 2048 )) || return 1 ;;
+  esac
+  # -type and -extract are two reads, and the caller pastes int, float, bool
+  # and date bare: a string written in between must not pass as one of them.
+  case "$type" in
+    bool)  [[ "$value" == (TRUE|FALSE) ]] || return 1 ;;
+    int)   [[ "$value" =~ '^-?[0-9]+$' ]] || return 1 ;;
+    float) [[ "$value" =~ '^-?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?$|^-?(inf|nan)$' ]] || return 1 ;;
+    date)  [[ "$value" =~ '^[0-9TZ:.+-]+$' ]] || return 1 ;;
   esac
   printf '%s|%s|\n' "$type" "$value"
 }
@@ -2307,10 +2349,10 @@ _note_device_uuid() {
 }
 
 _note_byhost_uuid() {
-  local kind="$1" path="$2" key="${3:-}"
+  local kind="$1" ppath="$2" key="${3:-}"
   # The display UUID has its own NOTE, which contradicts the --mdm advice here.
   [[ "$key" == *"Device.mntr."[0-9A-Fa-f]* ]] && return 0
-  case "$path" in
+  case "$ppath" in
     # MDM mode: $UUID is resolved once in the header; nothing to add.
     *'$UUID'*)
       return 0
@@ -2428,8 +2470,7 @@ _process_py_meta() {
 
   local _domain_note_emitted=false _last_array_base=""
   local -a _pending_comments=()
-  local _array_base _array_idx _array_keys _pb_cmd _pc _k _mdm_path _pb_esc pb_full
-  local -a _array_key_list
+  local _array_base _array_idx _array_keys _pb_cmd _pc _mdm_path _pb_esc pb_full
 
   while IFS=$'\t' read -r _array_base _array_idx _array_keys; do
     [ -n "$_array_base" ] || continue
@@ -2442,8 +2483,8 @@ _process_py_meta() {
     # ARRAYRW: the whole string array in one command; the deletion worker skips it.
     if [ "$_array_base" = "ARRAYRW" ]; then
       local _rw_base="$_array_idx" _rw_host=""
-      _SKIP_KEYS["$_rw_base"]=1
-      _ARRAY_REWRITTEN["$_rw_base"]=1
+      # Bare subscript: ["$x"] stores the quotes and the deletion worker emitted the list again.
+      _ARRAY_REWRITTEN[$_rw_base]=1
       if is_noisy_key "$dom" "$_rw_base"; then _dbg_filtered "$dom $_rw_base (noise-array)"; continue; fi
       if [ "$_domain_note_emitted" = "false" ]; then
         _emit_contextual_note "$dom" "$_rw_base"
@@ -2514,27 +2555,8 @@ _process_py_meta() {
       _log_kind "$kind" "Cmd: $(_mdm_wrap "$pb_full")"
       continue
     fi
-    # Metadata line: fill _SKIP_KEYS at every level the workers produced.
+    # Metadata line: the array or dict the next PBCMD lines belong to.
     _last_array_base="$_array_base"
-    _SKIP_KEYS["$_array_base"]=1
-    if [ -n "$_array_idx" ]; then
-      _SKIP_KEYS[":${_array_base}:${_array_idx}"]=1
-    fi
-    if [ -n "$_array_keys" ]; then
-      IFS=',' read -rA _array_key_list <<< "$_array_keys"
-      for _k in "${_array_key_list[@]}"; do
-        [ -n "$_k" ] || continue
-        _k="${_k#"${_k%%[![:space:]]*}"}"; _k="${_k%"${_k##*[![:space:]]}"}"   # trim, fork-free
-        [ -n "$_k" ] || continue
-        _SKIP_KEYS["$_k"]=1
-        _SKIP_KEYS["${_array_base}:${_k}"]=1
-        _SKIP_KEYS[":${_array_base}:${_k}"]=1
-        if [ -n "$_array_idx" ]; then
-          _SKIP_KEYS["${_array_base}:${_array_idx}:${_k}"]=1
-          _SKIP_KEYS[":${_array_base}:${_array_idx}:${_k}"]=1
-        fi
-      done
-    fi
   done <<< "$meta_raw"
   # Flush buffered comments (a NOTE can be the only output), except the two that
   # INTRODUCE commands, when every PBCMD was filtered.
@@ -2595,7 +2617,7 @@ _process_diff_lines() {
     # A key may hold a " (plutil -p escapes nothing): split on the first `" => `.
     # Into a variable first: that expansion inside [ ] is an "invalid subscript".
     if [[ "$_aline" == *'" => '* ]]; then _aline="${_aline#*\"}"; _aline="${_aline%%\" => *}"; _added_keys[$_aline]=1; fi
-  done < <(/usr/bin/diff -u "$prev" "$curr" 2>/dev/null | /usr/bin/awk 'NR>2 && $0 ~ /^\+/ && $0 !~ /^\+\+\+/' || true)  # diff exits 1 when files differ (always, here) → pipefail fires ZERR/set -e; guard it
+  done < <(/usr/bin/diff -u "$prev" "$curr" 2>/dev/null | /usr/bin/awk 'NR>2 && $0 ~ /^\+  "/' || true)  # top-level additions only; diff exits 1 when files differ (always, here) → pipefail fires ZERR/set -e; guard it
 
   local dline kv keyname val snippet pretty_key array_meta array_name array_idx trimmed cmd delete_cmd
   while IFS= read -r dline; do
@@ -2611,14 +2633,6 @@ _process_diff_lines() {
     [ -n "$keyname" ] || continue
 
     [ -n "${_SKIP_KEYS[$keyname]:-}" ] && continue
-
-    # Drop sub-keys of dict additions leaking into the top-level diff.
-    if [ "${_HAS_ARRAY_ADDITIONS:-false}" = "true" ] && [[ "$keyname" != *":"* ]]; then
-      if [[ "$keyname" == *" "* ]] || \
-         [[ "$keyname" =~ ^(InputSourceKind|KeyboardLayout|tile-data|file-data|file-label|bundle-identifier|_CFURLString).*$ ]]; then
-        continue
-      fi
-    fi
 
     if is_noisy_key "$dom" "$keyname"; then _dbg_filtered "$dom $keyname (noise-key)"; continue; fi
 
@@ -2637,6 +2651,7 @@ _process_diff_lines() {
     case "$dline" in
       +*)
         [ -n "$array_name" ] && continue
+        # Top-level keys only (two spaces in a plutil -p dump): the workers own the rest.
         [[ "$dline" =~ ^[+][[:space:]]{4,}\" ]] && continue
         trimmed="${val#"${val%%[![:space:]]*}"}"; trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
         cmd=$(_build_defaults_write_cmd "$dom" "$keyname" "$trimmed" "$hostflag" "$type_src")
@@ -2646,8 +2661,9 @@ _process_diff_lines() {
         [[ "$dline" =~ ^[-][[:space:]]{4,}\" ]] && continue
         [ -n "${_added_keys[$keyname]:-}" ] && continue
         [[ "$dom" == com.apple.print.custompresets* ]] && continue
-        # Truly gone, not just changed.
-        if [ -z "$array_name" ] && /usr/bin/grep -qF "\"$keyname\" =>" "$curr" 2>/dev/null; then
+        # Truly gone, not just changed. At the top level only: a nested key of
+        # the same name once hid the deletion. ENVIRON keeps a \ in the key.
+        if [ -z "$array_name" ] && _PW_K="  \"$keyname\" =>" /usr/bin/awk 'index($0, ENVIRON["_PW_K"]) == 1 { f = 1; exit } END { exit !f }' "$curr" 2>/dev/null; then
           continue
         fi
         delete_cmd=$(_build_defaults_delete_cmd "$dom" "$keyname" "$array_name" "$array_idx" "$hostflag")
@@ -2706,8 +2722,44 @@ def load(path):
         except Exception:
             return {}
 
-prev = load(prev_path)
-curr = load(curr_path)
+def _ctl(s):
+    return any(ord(c) < 32 or ord(c) == 127 for c in s)
+
+# The records below are lines of tab or \x1f fields, some pasted into a command
+# as they are: a key or a nested string holding a control character forged one.
+# Such a key is dropped, such a value becomes None (no plist type, never emitted).
+# A top-level string stays: the shell reads multi-line ones from the file.
+def _safe(obj, top=True, parts=(), drops=None):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if _ctl(k):
+                if drops is not None: drops.append(parts + (k,))
+            else:
+                out[k] = v if top and isinstance(v, str) else _safe(v, False, parts + (k,), drops)
+        return out
+    if isinstance(obj, list):
+        return [_safe(e, False, parts + (str(i),), drops) for i, e in enumerate(obj)]
+    if isinstance(obj, str) and _ctl(obj):
+        if drops is not None: drops.append(parts)
+        return None
+    return obj
+
+_raw_prev, _raw_curr, _drops = load(prev_path), load(curr_path), []
+prev = _safe(_raw_prev)
+curr = _safe(_raw_curr, drops=_drops)
+
+def _at(obj, parts):
+    for p in parts:
+        if isinstance(obj, dict) and p in obj: obj = obj[p]
+        elif isinstance(obj, list) and p.isdigit() and int(p) < len(obj): obj = obj[int(p)]
+        else: return KeyError
+    return obj
+
+# What _safe dropped and this write changed, shown as key:sub:0 (? for a control character).
+def _ctl_changed():
+    return [':'.join(''.join('?' if _ctl(c) else c for c in str(p)) for p in d)
+            for d in _drops if _at(_raw_prev, d) != _at(_raw_curr, d)]
 
 # defaults parses each -array element as an old-style plist: (x) became a
 # list, $(x) {x} <x> were refused. Plain ones stay bare; others go quoted.
@@ -2895,7 +2947,8 @@ for prefix, index, item in results:
                 import urllib.parse as _up
                 _url = (td.get("file-data") or {}).get("_CFURLString") or ""
                 _path = _up.unquote(_url.replace("file://", "").rstrip("/")) if _url else ""
-                if _path:
+                # unquote() can decode a %0A the tree no longer holds.
+                if _path and not _ctl(_path):
                     _sect = "apps" if arr_name == "persistent-apps" else "others"
                     # The line is copied and run: a ' in the path closes the quote.
                     _pq = _path.replace("'", "'\\''")
@@ -3053,8 +3106,6 @@ emit_array_deletions() {
   typeset -A _noted_del_arrays=()
   while IFS=$'\x1f' read -r base idx keylist app_label elem_value elem_rewrite; do
     [ -n "$base" ] || continue
-    # This worker owns the key, or the diff pass builds an invalid write.
-    _SKIP_KEYS["$base"]=1
 
     if is_noisy_key "$dom" "$base"; then _dbg_filtered "$dom $base (noise-array)"; continue; fi
     # Already emitted whole by the additions worker (a replace in one diff).
@@ -3205,6 +3256,11 @@ def filter_print_preset_settings(settings_dict):
 
 is_print_preset = domain.startswith('com.apple.print.custompresets')
 
+# Dropped by _safe, so silent below: say so, the change is real.
+_cc = _ctl_changed()
+if _cc:
+    print("PBCMD\t# NOTE: not emitted (a tab or newline inside, set by hand): %s" % ', '.join(_cc[:3] + (['…'] if len(_cc) > 3 else [])))
+
 changed_top_keys = set()
 _first_create_noted = False
 for top_key in sorted(curr.keys()):
@@ -3338,7 +3394,7 @@ PY
 }
 
 # Run the 3 Python workers in parallel; fill the GLOBALS _SKIP_KEYS and
-# _HAS_ARRAY_ADDITIONS (never local). Args: kind dom prev_json curr_json path key
+# _MLSTR_KEYS (never local). Args: kind dom prev_json curr_json path key
 _run_py_diff_workers() {
   local kind="$1" dom="$2" prev_json="$3" curr_json="$4" pb_plist_path="$5" key="$6"
   local _py_add="$CACHE_DIR/${key}.py.add" _py_del="$CACHE_DIR/${key}.py.del" _py_nest="$CACHE_DIR/${key}.py.nest"
@@ -3362,9 +3418,6 @@ _run_py_diff_workers() {
     fi
   fi
   if [ -n "$_array_meta_raw" ]; then
-    # MLSTR flags alone would drop the spaced keys of this diff (see _process_diff_lines).
-    local -a _meta_lines=("${(@f)_array_meta_raw}")
-    (( ${#${_meta_lines:#MLSTR$'\t'*}} )) && _HAS_ARRAY_ADDITIONS=true
     _process_py_meta "$kind" "$dom" "$_array_meta_raw" "$pb_plist_path"
   fi
   emit_array_deletions "$kind" "$dom" "$prev_json" "$curr_json" "$_py_del" "$pb_plist_path"
@@ -3484,11 +3537,11 @@ _emit_contextual_note() {
 # NAMES. Returns 1 (generic NOTE) outside CurrentSet, for an unnamed or shared
 # name. Names are escaped like values: they are pasted into a root shell.
 _note_network_order() {
-  local kind="$1" cmd="$2" path="${3:-}" set_uuid names
+  local kind="$1" cmd="$2" ppath="${3:-}" set_uuid names
   [ -n "$PYTHON3_BIN" ] || return 1
   # The diffed file, else the canonical path (the ~ path of show_domain_diff is wrong).
-  [ -r "$path" ] || path="/Library/Preferences/SystemConfiguration/preferences.plist"
-  [ -r "$path" ] || return 1
+  [ -r "$ppath" ] || ppath="/Library/Preferences/SystemConfiguration/preferences.plist"
+  [ -r "$ppath" ] || return 1
   set_uuid="${cmd#*:Sets:}"; set_uuid="${set_uuid%%:*}"
   [ -n "$set_uuid" ] || return 1
   # networksetup accepts only the services it lists, which can be fewer than
@@ -3496,7 +3549,7 @@ _note_network_order() {
   local _known
   _known=$(/usr/sbin/networksetup -listallnetworkservices 2>/dev/null | /usr/bin/sed '1d; s/^\*//') || _known=""
   local _out
-  _out=$(NS_KNOWN="$_known" "$PYTHON3_BIN" - "$path" "$set_uuid" 2>/dev/null <<'PY'
+  _out=$(NS_KNOWN="$_known" "$PYTHON3_BIN" - "$ppath" "$set_uuid" 2>/dev/null <<'PY'
 import os, plistlib, sys
 
 def esc(s):
@@ -3543,11 +3596,11 @@ PY
 # Location switch: :CurrentSet is a local UUID path; `scselect <name>` applies it.
 # Returns 1 when the set has no name or the name is shared.
 _note_network_location() {
-  local kind="$1" path="${2:-}" name
+  local kind="$1" ppath="${2:-}" name
   [ -n "$PYTHON3_BIN" ] || return 1
-  [ -r "$path" ] || path="/Library/Preferences/SystemConfiguration/preferences.plist"
-  [ -r "$path" ] || return 1
-  name=$("$PYTHON3_BIN" - "$path" 2>/dev/null <<'LOC'
+  [ -r "$ppath" ] || ppath="/Library/Preferences/SystemConfiguration/preferences.plist"
+  [ -r "$ppath" ] || return 1
+  name=$("$PYTHON3_BIN" - "$ppath" 2>/dev/null <<'LOC'
 import plistlib, sys
 try:
     with open(sys.argv[1], 'rb') as handle:
@@ -3580,10 +3633,10 @@ LOC
 # Only verbs `networksetup -help` lists (26.6.2). Returns 1 for an unmapped key,
 # an unnamed or shared service name, or an enabled proxy with no host.
 _note_network_svc_setting() {
-  local kind="$1" cmd="$2" path="${3:-}" uuid group out line
+  local kind="$1" cmd="$2" ppath="${3:-}" uuid group out line
   [ -n "$PYTHON3_BIN" ] || return 1
-  [ -r "$path" ] || path="/Library/Preferences/SystemConfiguration/preferences.plist"
-  [ -r "$path" ] || return 1
+  [ -r "$ppath" ] || ppath="/Library/Preferences/SystemConfiguration/preferences.plist"
+  [ -r "$ppath" ] || return 1
   uuid="${cmd#*:NetworkServices:}"; uuid="${uuid%%:*}"
   [ -n "$uuid" ] || return 1
   # __INACTIVE__ first: the same key under DNS means something else.
@@ -3606,7 +3659,7 @@ _note_network_svc_setting() {
       *) return 1 ;;
     esac
   fi
-  out=$("$PYTHON3_BIN" - "$path" "$uuid" "$group" 2>/dev/null <<'NS'
+  out=$("$PYTHON3_BIN" - "$ppath" "$uuid" "$group" 2>/dev/null <<'NS'
 import plistlib, sys
 
 def esc(text):
@@ -3748,21 +3801,21 @@ NS
 # NOTE for the rest of the network tree: service UUIDs are minted on THIS Mac
 # (and re-minted by VPN agents on wake). Names the real reproducers.
 _note_network_service() {
-  local kind="$1" dom="$2" cmd="$3" path="${4:-}"
+  local kind="$1" dom="$2" cmd="$3" ppath="${4:-}"
   [ "$dom" = preferences ] || return 0
   case "$cmd" in
     # An order change is reproducible: emit it; NOTE only if it cannot be built.
     *":CurrentSet"*)
-      if _note_network_location "$kind" "$path"; then return 0; fi
+      if _note_network_location "$kind" "$ppath"; then return 0; fi
       ;;
     *":Network:Global:IPv4:ServiceOrder"*)
-      if _note_network_order "$kind" "$cmd" "$path"; then return 0; fi
+      if _note_network_order "$kind" "$cmd" "$ppath"; then return 0; fi
       ;;
     # Same rule for DNS, proxies, TCP/IP method and service on/off.
     *":NetworkServices:"*":DNS:"*|*":NetworkServices:"*":Proxies:"*|\
     *":NetworkServices:"*":IPv4:"*|*":NetworkServices:"*":IPv6:"*|\
     *":NetworkServices:"*":__INACTIVE__"*)
-      if _note_network_svc_setting "$kind" "$cmd" "$path"; then return 0; fi
+      if _note_network_svc_setting "$kind" "$cmd" "$ppath"; then return 0; fi
       ;;
     *":NetworkServices:"*|*":Sets:"*":Network:"*) ;;
     *) return 0 ;;
@@ -3985,12 +4038,12 @@ _note_group_container_domain() {
 # ---------------------------------------
 
 show_plist_diff() {
-  local kind="$1" path="$2" mode="${3:-normal}" silent="false"
+  local kind="$1" ppath="$2" mode="${3:-normal}" silent="false"
   [ "$mode" = "silent" ] && silent="true"
-  [ -f "$path" ] || return 0
+  [ -f "$ppath" ] || return 0
 
   local _dom
-  domain_from_plist_path "$path"; _dom="$REPLY"
+  domain_from_plist_path "$ppath"; _dom="$REPLY"
   if is_excluded_domain "$_dom"; then
     _dbg_filtered "$_dom (excluded-domain)"
     return 0
@@ -3999,11 +4052,11 @@ show_plist_diff() {
   # System prefs: commands target the /Library file, not the ~/Library copy.
   typeset -g _EMIT_SYS=false _EMIT_SYS_DOM=""
   # The REAL path: system plists can sit in subdirectories.
-  [[ "$path" == /Library/Preferences/* && "$path" != */ByHost/* ]] && { _EMIT_SYS=true; _EMIT_SYS_DOM="${path%.plist}"; }
+  [[ "$ppath" == /Library/Preferences/* && "$ppath" != */ByHost/* ]] && { _EMIT_SYS=true; _EMIT_SYS_DOM="${ppath%.plist}"; }
 
   init_cache
   local key prev curr prev_json curr_json
-  key=$(hash_path "$path")
+  key=$(hash_path "$ppath")
   prev="$CACHE_DIR/${key}.prev"
   curr="$CACHE_DIR/${key}.curr"
   prev_json="$CACHE_DIR/${key}.prev.json"
@@ -4038,13 +4091,13 @@ show_plist_diff() {
     # Wait on these two pids: a bare `wait` also waits for background flush hints
     # and, on a hung cfprefsd, froze the diff while holding the lock.
     local _dp_pid _dpj_pid
-    dump_plist "$path" "$curr" &
+    dump_plist "$ppath" "$curr" &
     _dp_pid=$!
-    dump_plist_json "$path" "$curr_json" &
+    dump_plist_json "$ppath" "$curr_json" &
     _dpj_pid=$!
     wait "$_dp_pid" "$_dpj_pid" 2>/dev/null || true
   else
-    dump_plist "$path" "$curr"
+    dump_plist "$ppath" "$curr"
   fi
 
   # cfprefsd writes asynchronously: retry with growing delays, hinting a sync.
@@ -4052,7 +4105,7 @@ show_plist_diff() {
     local _retry_delay _retry_changed=false _last_mtime _cur_mtime
     # ByHost needs its own -currentHost flush.
     local _flush_hostflag=""
-    [[ "$path" == *"/ByHost/"* ]] && _flush_hostflag="-currentHost"
+    [[ "$ppath" == *"/ByHost/"* ]] && _flush_hostflag="-currentHost"
     # zstat, not a `stat` fork; same one-second granularity.
     local -A _mst
     _mtime_of() {
@@ -4062,24 +4115,24 @@ show_plist_diff() {
         /usr/bin/stat -f %m "$1" 2>/dev/null || printf ''
       fi
     }
-    _last_mtime=$(_mtime_of "$path")
+    _last_mtime=$(_mtime_of "$ppath")
     for _retry_delay in 0.1 0.2 0.3 0.5 0.7; do
       /bin/sleep "$_retry_delay"
       "${RUN_AS_USER[@]}" /usr/bin/defaults ${_flush_hostflag:+$_flush_hostflag} read "$_dom" >/dev/null 2>&1 || true
-      _cur_mtime=$(_mtime_of "$path")
+      _cur_mtime=$(_mtime_of "$ppath")
       # Last retry: always dump (mtime cannot see a same-second write).
       if [ "$_retry_delay" != "0.7" ] && [ -n "$_cur_mtime" ] && [ "$_cur_mtime" = "$_last_mtime" ]; then
         continue
       fi
       _last_mtime="$_cur_mtime"
-      dump_plist "$path" "$curr"
+      dump_plist "$ppath" "$curr"
       if ! /usr/bin/cmp -s "$prev" "$curr" 2>/dev/null; then
         _retry_changed=true
         break
       fi
     done
     if [ "$_retry_changed" = "true" ] && [ "$silent" != "true" ]; then
-      dump_plist_json "$path" "$curr_json"
+      dump_plist_json "$ppath" "$curr_json"
     fi
     if [ -s "$prev" ] && [ -s "$curr" ] && /usr/bin/cmp -s "$prev" "$curr" 2>/dev/null; then
       /bin/rm -f "$curr" "$curr_json" 2>/dev/null || true
@@ -4097,18 +4150,17 @@ show_plist_diff() {
 
   typeset -gA _SKIP_KEYS _ARRAY_REWRITTEN _MLSTR_KEYS
   _SKIP_KEYS=(); _ARRAY_REWRITTEN=(); _MLSTR_KEYS=()
-  typeset -g _HAS_ARRAY_ADDITIONS=false
   # The print-preset NOTE below needs this diff to add a command line.
   local _cmd0=${_CMD_LINES:-0}
 
   if [ "$silent" != "true" ] && [ -n "$PYTHON3_BIN" ] && [ -s "$prev_json" ] && [ -s "$curr_json" ]; then
-    _run_py_diff_workers "$kind" "$_dom" "$prev_json" "$curr_json" "$path" "$key"
+    _run_py_diff_workers "$kind" "$_dom" "$prev_json" "$curr_json" "$ppath" "$key"
   fi
 
   if [ "$silent" != "true" ]; then
-    local _base="$(/usr/bin/basename "$path")"
+    local _base="$(/usr/bin/basename "$ppath")"
     local _emit_dom="${_base%.plist}" _emit_hostflag=""
-    if [[ "$path" == *"/ByHost/"* ]]; then
+    if [[ "$ppath" == *"/ByHost/"* ]]; then
       _emit_hostflag="-currentHost"
       _emit_dom="$(printf '%s' "$_emit_dom" | /usr/bin/sed -E 's/\.[0-9A-Fa-f-]{8,}$//')"
     fi
@@ -4116,15 +4168,15 @@ show_plist_diff() {
       _note_desktoppr "$kind" "$prev" "$curr"
     fi
     # Network location: CurrentSet is filtered; say what reproduces it.
-    if [ "$_dom" = preferences ] && [[ "$path" == */SystemConfiguration/preferences.plist ]] \
+    if [ "$_dom" = preferences ] && [[ "$ppath" == */SystemConfiguration/preferences.plist ]] \
        && [ "$(_dump_value "$prev" CurrentSet)" != "$(_dump_value "$curr" CurrentSet)" ]; then
-      _note_network_location "$kind" "$path" || _log_kind "$kind" "Cmd: # NOTE: network location changed. Its name could not be resolved, so no scselect command is emitted."
+      _note_network_location "$kind" "$ppath" || _log_kind "$kind" "Cmd: # NOTE: network location changed. Its name could not be resolved, so no scselect command is emitted."
     fi
     if [ "$_dom" = "com.apple.TimeMachine" ] && _tm_autobackup_moved "$prev" "$curr"; then
       _SKIP_KEYS[AutoBackupInterval]=1
       _dbg_filtered "$_dom AutoBackupInterval (follows AutoBackup, which tmutil handles)"
     fi
-    _process_diff_lines "$kind" "$_emit_dom" "$_emit_hostflag" "$prev" "$curr" "$path" "$path" "$path"
+    _process_diff_lines "$kind" "$_emit_dom" "$_emit_hostflag" "$prev" "$curr" "$ppath" "$ppath" "$ppath"
     [ "$_dom" = "com.apple.dock" ] && _note_dock_reorder "$kind" "$prev_json" "$curr_json"
     _note_menubar_positions "$kind" "$prev" "$curr" "$_dom"
     [ "$_dom" = "com.apple.batteryui.charging.mac" ] && _note_charge_limit "$kind"
@@ -4164,7 +4216,6 @@ show_domain_diff() {
   prev_json="$CACHE_DIR/${key}.prev.json"
   typeset -gA _SKIP_KEYS _ARRAY_REWRITTEN _MLSTR_KEYS
   _SKIP_KEYS=(); _ARRAY_REWRITTEN=(); _MLSTR_KEYS=()
-  typeset -g _HAS_ARRAY_ADDITIONS=false
   local _cmd0=${_CMD_LINES:-0}
 
   if [ -n "$PYTHON3_BIN" ] && [ -s "$prev_json" ] && [ -s "$curr_json" ]; then
@@ -4339,6 +4390,10 @@ _watcher_parse() {
 # Empty re-read = transient tool failure: keep the last good baseline.
 _guard_nonempty() { [ -s "$1" ]; }
 
+# Startup barrier: a watcher marks its baseline taken (_W_READY, set at spawn),
+# and "can now make your changes" waits for all: a change made before is in it.
+_watcher_ready() { [ -n "${_W_READY:-}" ] && : > "$_W_READY" 2>/dev/null; return 0; }
+
 # Generic poll loop: every <interval>s re-read state via <read-fn>, let
 # [guard-fn] veto it, and on a change run <onchange-fn snap curr>.
 # The fns are nested functions of the caller (dynamic scoping).
@@ -4346,6 +4401,7 @@ _snapshot_watch() {
   local _name="$1" _interval="$2" _readfn="$3" _onchange="$4" _guard="${5:-}"
   local _snap="$PREFWATCH_TMPDIR/${_name}.snap" _curr="$PREFWATCH_TMPDIR/${_name}.curr"
   "$_readfn" > "$_snap" 2>/dev/null || true
+  _watcher_ready
   while true; do
     /bin/sleep "$_interval"
     "$_readfn" > "$_curr" 2>/dev/null || true
@@ -4475,19 +4531,19 @@ start_watch_all() {
   prefs_user="$TARGET_HOME/Library/Preferences"
 
   _snapshot_one_plist() {
-    local path="$1"
-    [ -f "$path" ] || return 0
+    local pfile="$1"
+    [ -f "$pfile" ] || return 0
     init_cache
     local key
-    key=$(hash_path "$path")
+    key=$(hash_path "$pfile")
     local prev="$CACHE_DIR/${key}.prev"
     local curr="$CACHE_DIR/${key}.curr"
     local prev_json="$CACHE_DIR/${key}.prev.json"
     local curr_json="$CACHE_DIR/${key}.curr.json"
     local _sp_pid _spj_pid
-    dump_plist "$path" "$curr" &
+    dump_plist "$pfile" "$curr" &
     _sp_pid=$!
-    dump_plist_json "$path" "$curr_json" &
+    dump_plist_json "$pfile" "$curr_json" &
     _spj_pid=$!
     wait "$_sp_pid" "$_spj_pid" 2>/dev/null || true
     /bin/mv -f "$curr" "$prev" 2>/dev/null || /bin/cp -f "$curr" "$prev" 2>/dev/null || :
@@ -4537,23 +4593,6 @@ start_watch_all() {
     _snapshot_tree System "$prefs_system"
   fi
 
-  if [ "${SNAPSHOT_READY:-false}" = "true" ]; then
-    snapshot_notice "Initial snapshots processed. You can now make your changes"
-    # Built from the same _WATCHERS registry as the launch loop, so it cannot drift.
-    local -a _watch_active=()
-    local _w=""
-    for _w in "${_WATCHERS[@]}"; do
-      _watcher_parse "$_w"
-      [ "$_W_SUMMARY" = y ] || continue
-      if eval "$_W_GUARD"; then _watch_active+=("$_W_NAME"); fi
-    done
-    # --debug only: startup noise otherwise.
-    if [ "${DEBUG_FILTER:-false}" = "true" ] && (( ${#_watch_active[@]} > 0 )); then
-      log_line "Cmd: # Watchers active: ${(j:, :)_watch_active}"
-    fi
-    _emit_mdm_resolver_header
-    log_line "Cmd: # NOTE: Changes may take a few seconds to appear. Wait between actions for reliable capture"
-  fi
 
   # The detector: periodic `find -newer` on the preference trees.
   poll_watch() {
@@ -4572,6 +4611,7 @@ start_watch_all() {
     (( ${#HOT_DOMAINS[@]} )) && _hotpaths=("$active_dir/"${^HOT_DOMAINS})
     [ -f "$marker_user" ] || /usr/bin/touch "$marker_user" 2>/dev/null || true
     [ -f "$marker_sys" ]  || /usr/bin/touch "$marker_sys" 2>/dev/null || true
+    _watcher_ready
 
     while true; do
       # Flush cfprefsd for domains active in the last 30s, every other cycle: the 20
@@ -4651,11 +4691,46 @@ start_watch_all() {
 
   # Launch every watcher whose guard passes (guard in an `if`: no set -e abort).
   # A new watcher is ONE registry entry.
-  local _w=""
+  local _w="" _rd="$PREFWATCH_TMPDIR/ready" _i _j _late
+  local -a _wready=() _wpids=()
+  /bin/mkdir -p "$_rd" 2>/dev/null || true
   for _w in "${_WATCHERS[@]}"; do
     _watcher_parse "$_w"
-    if eval "$_W_GUARD"; then _spawn "$_W_FN"; fi
+    if eval "$_W_GUARD"; then
+      typeset -g _W_READY="$_rd/$_W_NAME"
+      _spawn "$_W_FN"
+      _wready+=("$_W_READY"); _wpids+=("${_WATCH_PIDS[-1]}")
+    fi
   done
+  typeset -g _W_READY=""
+  # Up to 20 s for every baseline; a watcher that already returned counts as ready.
+  for _i in {1..80}; do
+    _late=0
+    for _j in {1..${#_wready}}; do
+      [ -e "${_wready[_j]}" ] && continue
+      kill -0 "${_wpids[_j]}" 2>/dev/null || continue
+      _late=1; break
+    done
+    (( _late )) || break
+    /bin/sleep 0.25
+  done
+  if [ "${SNAPSHOT_READY:-false}" = "true" ]; then
+    snapshot_notice "Initial snapshots processed. You can now make your changes"
+    # Built from the same _WATCHERS registry as the launch loop, so it cannot drift.
+    local -a _watch_active=()
+    local _w=""
+    for _w in "${_WATCHERS[@]}"; do
+      _watcher_parse "$_w"
+      [ "$_W_SUMMARY" = y ] || continue
+      if eval "$_W_GUARD"; then _watch_active+=("$_W_NAME"); fi
+    done
+    # --debug only: startup noise otherwise.
+    if [ "${DEBUG_FILTER:-false}" = "true" ] && (( ${#_watch_active[@]} > 0 )); then
+      log_line "Cmd: # Watchers active: ${(j:, :)_watch_active}"
+    fi
+    _emit_mdm_resolver_header
+    log_line "Cmd: # NOTE: Changes may take a few seconds to appear. Wait between actions for reliable capture"
+  fi
 
   wait
 }
@@ -4682,6 +4757,7 @@ cups_sharing_watch() {
   local share_snap=""
   share_snap=$(/usr/bin/grep -iE "^Browsing[[:space:]]+" "$cupsdconf" 2>/dev/null | /usr/bin/head -1 | /usr/bin/awk '{print tolower($2)}' || true)
   [ -z "$share_snap" ] && share_snap="off"
+  _watcher_ready
 
   while true; do
     /bin/sleep 0.5 || true
@@ -4710,6 +4786,7 @@ cups_watch() {
   cups_current="$PREFWATCH_TMPDIR/cups.curr"
 
   /usr/bin/lpstat -a 2>/dev/null | /usr/bin/awk '{print $1}' | /usr/bin/sort > "$cups_snapshot" 2>/dev/null || true
+  _watcher_ready
 
   # `|| true` on every sleep: TERM lands in the sleep and set -e would log an ABORT.
   while true; do
@@ -4731,7 +4808,7 @@ cups_watch() {
       uri=$(/usr/bin/lpstat -v "$printer" 2>/dev/null | /usr/bin/sed -nE 's/.*:[[:space:]]+(.*)/\1/p') || uri=""
 
       local opts=""
-      opts=$( { /usr/bin/lpoptions -p "$printer" 2>/dev/null | /usr/bin/tr ' ' '\n' | /usr/bin/grep -E '^(media|sides|print-color-mode|print-quality|printer-is-shared)=' | while IFS= read -r o; do printf " -o %s" "$o"; done; } || true)  # grep exits 1 if the printer has none of these → guard set -e
+      opts=$( { /usr/bin/lpoptions -p "$printer" 2>/dev/null | /usr/bin/tr ' ' '\n' | /usr/bin/grep -E '^(media|sides|print-color-mode|print-quality|printer-is-shared)=[A-Za-z0-9_.,:-]+$' | while IFS= read -r o; do printf " -o %s" "$o"; done; } || true)  # pasted bare into a sudo line: plain values only. grep exits 1 on none → guard set -e
 
       # Escaped: a queue name allows $, backtick and parentheses, and the URI comes from mDNS.
       local cmd="sudo lpadmin -p \"$(_escape_dq "$printer")\""
@@ -4762,6 +4839,8 @@ sharing_exec_watch() {
     return 0
   fi
   /bin/mkdir -p "$PREFWATCH_TMPDIR/sharing_recent" 2>/dev/null || true
+  # A stream: nothing to baseline, it reports from its start.
+  _watcher_ready
 
   # readline(), not `for line in stdin` (buffers); -u unbuffers. The trailing "
   # anchors each pattern on the executable-path field of eslogger.
@@ -5020,6 +5099,7 @@ PY
     fi
   }
 
+  _watcher_ready
   while true; do
     /bin/sleep 2 || true
     if [ -f "$sys_plist" ]; then
@@ -5085,6 +5165,7 @@ pmset_watch() {
   pmset_current="$PREFWATCH_TMPDIR/pmset.curr"
 
   /usr/bin/pmset -g custom > "$pmset_snapshot" 2>/dev/null || true
+  _watcher_ready
 
   while true; do
     /bin/sleep 2 || true
@@ -5191,10 +5272,13 @@ for rec in recs:
     if not isinstance(rec, dict): continue
     name = one(rec, "RecordName")
     if not name: continue
+    # A tab or newline in a name shifts the fields; the flags are pasted bare.
+    def flag(key): return "1" if str(one(rec, key, "0")) == "1" else "0"
+    if any(ord(c) < 32 for c in "".join(str(one(rec, k)) for k in ("RecordName", "directory_path", "smb_name"))): continue
     # Only the seven fields `sharing` can set; per-machine UUIDs are not selected.
-    rows.append((name, one(rec,"directory_path"), one(rec,"smb_shared","0"),
-                 one(rec,"smb_guestaccess","0"), one(rec,"smb_readonly","0"),
-                 one(rec,"smb_sealed","0"), one(rec,"smb_name", name)))
+    rows.append((name, one(rec,"directory_path"), flag("smb_shared"),
+                 flag("smb_guestaccess"), flag("smb_readonly"),
+                 flag("smb_sealed"), one(rec,"smb_name", name)))
 for row in sorted(rows):
     print("\t".join(str(x) for x in row))
 ' || true
@@ -5372,7 +5456,9 @@ for e in d.get("LSHandlers", []):
     else:
         continue
     if key in seen: continue
-    seen.add(key); rows.append(key + "\t" + app)
+    # The file is user-writable: a newline here started a row whose first field is pasted bare.
+    if any(ord(c) < 32 for c in key.split("\t", 1)[1] + str(app)): continue
+    seen.add(key); rows.append(key + "\t" + str(app))
 for r in sorted(rows): print(r)
 PY
   }
@@ -5380,7 +5466,7 @@ PY
   _onchange_defapps() {
     local _snap="$1" _curr="$2" _kind _what _app
     while IFS=$'\t' read -r _kind _what _app; do
-      [ -n "$_kind" ] || continue
+      [[ "$_kind" == (url|type) ]] || continue
       _note_should_show __default_apps__ && log_line "Cmd: # NOTE: needs utiluti (github.com/scriptingosx/utiluti)"
       # Every type prompts, not only the browser (CSV measured on 27.0.1); utiluti
       # blocks until someone answers, so an unattended policy hangs.
@@ -5671,7 +5757,9 @@ nvram_watch() {
         StartupMute)
           log_line "Cmd: # NOTE: startup sound changed (Settings > Sound). It lives in NVRAM, not a plist." ;;
       esac
-      log_line "Cmd: sudo /usr/sbin/nvram ${_k}=$(_escape_dq "$_v")"
+      # nvram prints a printable byte as itself: a volume of 0x3B is `;`.
+      if [[ "$_v" =~ '^[A-Za-z0-9%._:/+-]*$' ]]; then log_line "Cmd: sudo /usr/sbin/nvram ${_k}=${_v}"
+      else log_line "Cmd: sudo /usr/sbin/nvram \"${_k}=$(_escape_dq "$_v")\""; fi
     done < "$_curr"
     return 0
   }
@@ -5702,9 +5790,9 @@ timezone_watch() {
           # Automatic time zone can overwrite a manual set.
           [ "$(defaults read /Library/Preferences/com.apple.timezone.auto Active 2>/dev/null)" = "1" ] \
             && _log_note_wrapped "" "'Set time zone automatically' is ON (com.apple.timezone.auto). It can override a manual set; turn it off first (Settings > Date & Time)"
-          log_line "Cmd: sudo /usr/sbin/systemsetup -settimezone \"$_v\"" ;;
+          log_line "Cmd: sudo /usr/sbin/systemsetup -settimezone \"$(_escape_dq "$_v")\"" ;;
         ntp)
-          log_line "Cmd: sudo /usr/sbin/systemsetup -setnetworktimeserver \"$_v\"" ;;
+          log_line "Cmd: sudo /usr/sbin/systemsetup -setnetworktimeserver \"$(_escape_dq "$_v")\"" ;;
       esac
     done < "$_curr"
     return 0
@@ -5978,6 +6066,7 @@ if [ "$ALL_MODE" = "true" ]; then
 fi
 # Before the banner: without root /var/log is refused and the log lands in /tmp.
 LOGFILE="$(prepare_logfile "$LOGFILE")"
+_log_open_fd "$LOGFILE" || print -u2 "prefwatch: cannot open $LOGFILE, nothing is logged to a file"
 printf "PrefWatch: %s → %s\n" "$_pf_target" "$LOGFILE"
 if [ -z "$PYTHON3_BIN" ]; then
   # The prompt carries the warning (Jamf GUI users see no stdout). `||` keeps
@@ -6001,15 +6090,10 @@ fi
 # Log path, version and macOS build, printed once even under ONLY_CMDS.
 _os_ver="$(/usr/bin/sw_vers -productVersion 2>/dev/null || printf '?')"
 _os_build="$(/usr/bin/sw_vers -buildVersion 2>/dev/null || printf '?')"
-if [ "${ONLY_CMDS:-false}" = "true" ]; then
-  { printf "[init] Log file: %s\n" "$LOGFILE"
-    printf "[init] prefwatch %s on macOS %s (%s)\n" "${SCRIPT_VERSION:-?}" "$_os_ver" "$_os_build"
-  } >> "$LOGFILE" 2>/dev/null || true
-else
-  { printf "[init] Log file: %s\n" "$LOGFILE"
-    printf "[init] prefwatch %s on macOS %s (%s)\n" "${SCRIPT_VERSION:-?}" "$_os_ver" "$_os_build"
-  } | /usr/bin/tee -a "$LOGFILE" 2>/dev/null || true
-fi
+_init_txt="[init] Log file: $LOGFILE
+[init] prefwatch ${SCRIPT_VERSION:-?} on macOS $_os_ver ($_os_build)"
+[ "${ONLY_CMDS:-false}" = "true" ] || print -r -- "$_init_txt"
+print -r -- "$_init_txt" >&$LOGFD 2>/dev/null || true
 /usr/bin/logger -t "prefwatch[init]" -- "Log file: $LOGFILE"
 
 if [ "$ALL_MODE" = "true" ]; then
@@ -6021,8 +6105,10 @@ fi
 if [ -n "$PYTHON3_BIN" ]; then
   log_line "Python3: $PYTHON3_BIN (array change detection enabled)"
 else
-  printf "WARNING: Xcode Command Line Tools not installed. Python3 unavailable\n"         | tee -a "$LOGFILE" 2>/dev/null || true
-  printf "Without Python3: array/dict changes and PlistBuddy commands will not be detected\n" | tee -a "$LOGFILE" 2>/dev/null || true
+  _init_txt="WARNING: Xcode Command Line Tools not installed. Python3 unavailable
+Without Python3: array/dict changes and PlistBuddy commands will not be detected"
+  print -r -- "$_init_txt"
+  print -r -- "$_init_txt" >&$LOGFD 2>/dev/null || true
   /usr/bin/logger -t "prefwatch[init]" -- "Python3 unavailable. Limited detection"
 fi
 
@@ -6033,7 +6119,7 @@ if [ "$ALL_MODE" = "true" ] && [ "$(id -u)" -ne 0 ]; then
   local _w2="[$_ts]   Not covered: /Library/Preferences (system), sharing commands, launchd state"
   local _w3="[$_ts]   For those, re-run with: sudo $0 ALL"
   printf "%s\n%s\n%s\n" "$_w1" "$_w2" "$_w3"
-  printf "%s\n%s\n%s\n" "$_w1" "$_w2" "$_w3" >> "$LOGFILE" 2>/dev/null || true
+  printf "%s\n%s\n%s\n" "$_w1" "$_w2" "$_w3" >&$LOGFD 2>/dev/null || true
   /usr/bin/logger -t "prefwatch[init]" -- "Running without sudo. System prefs and root-only watchers unavailable"
 fi
 
