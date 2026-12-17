@@ -1,6 +1,8 @@
 # Changelog
 
-## 1.5.4 — unreleased
+## 1.5.5 — unreleased
+
+## 1.5.4 — 2026-12-17
 
 ### Fix
 - A multi-line string changed past its first line emitted nothing; one whose first line ended in `"` was cut there. Both are written whole now.
