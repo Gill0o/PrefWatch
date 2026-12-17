@@ -2,6 +2,9 @@
 
 ## 1.5.5 — unreleased
 
+### Fix
+- A multi-line string ending in a newline lost it. It is kept now.
+
 ## 1.5.4 — 2026-12-17
 
 ### Fix

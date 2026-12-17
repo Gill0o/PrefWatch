@@ -2174,6 +2174,7 @@ convert_delete_to_plistbuddy() {
 # ' and its escaped form, built char by char: inline in ${//} it goes wrong.
 typeset -g _SQ="'"
 typeset -g _SQ_ESC="${_SQ}\\${_SQ}${_SQ}"
+typeset -g _SQ_BS="\\${_SQ}"
 
 # Escape a path for double quotes, keeping the $loggedInUser/$UUID tokens of mdm_plist_path.
 _escape_pb_path() {
@@ -2256,9 +2257,10 @@ _build_defaults_write_cmd() {
       case "$plutil_type" in
         string)
           if [[ "$plutil_value" == *$'\n'* ]]; then
-            # Multi-line: one log line, POSIX, exact once run.
-            local _ml="${plutil_value//\\/\\\\}"; _ml="${_ml//$'\n'/\\n}"; _ml="${_ml//$_SQ/$_SQ_ESC}"
-            cmd="${_w} -string \"\$(printf '%b' '${_ml}')\""
+            # Multi-line: one log line; $'…' keeps a final newline that "$( )" drops.
+            local _ml="${plutil_value//\\/\\\\}"; _ml="${_ml//$_SQ/$_SQ_BS}"
+            _ml="${_ml//$'\n'/\\n}"; _ml="${_ml//$'\r'/\\r}"; _ml="${_ml//$'\t'/\\t}"
+            cmd="${_w} -string \$'${_ml}'"
           else
             cmd="${_w} -string \"$(_escape_dq "$plutil_value")\""
           fi ;;
